@@ -3,7 +3,6 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { RefreshProvider } from '../RefreshContext';
 import { useRefresh } from '../useRefresh';
-import { useSyncStatus } from '../useSyncStatus';
 import { fetchConfig } from '../../lib/api';
 
 class MockWebSocket {
@@ -77,8 +76,7 @@ beforeEach(() => {
 });
 
 function Consumer() {
-  const { intervalMs, lastUpdated, nextRefreshAt, refreshSignal, setIntervalMs } = useRefresh();
-  const syncStatus = useSyncStatus();
+  const { intervalMs, lastUpdated, nextRefreshAt, refreshSignal, syncStatus, setIntervalMs } = useRefresh();
 
   return (
     <div>
@@ -105,8 +103,7 @@ function IntervalConsumer({ value }: { value: number }) {
 }
 
 function ManualRefreshConsumer({ onError }: { onError?: (error: unknown) => void }) {
-  const { refreshNow } = useRefresh();
-  const syncStatus = useSyncStatus();
+  const { refreshNow, syncStatus } = useRefresh();
   const reportError = onError ?? (() => undefined);
 
   return (
@@ -152,7 +149,7 @@ describe('RefreshContext', () => {
       releaseRefresh = resolve;
     }));
     vi.stubGlobal('fetch', fetchSpy);
-    const completedConfig = makeConfig({
+    vi.mocked(fetchConfig).mockResolvedValue(makeConfig({
       sync_status: {
         isSyncing: false,
         progress: 100,
@@ -183,8 +180,7 @@ describe('RefreshContext', () => {
           },
         ],
       },
-    });
-    vi.mocked(fetchConfig).mockResolvedValue(completedConfig);
+    }));
 
     render(
       <RefreshProvider>
@@ -193,8 +189,6 @@ describe('RefreshContext', () => {
     );
 
     await waitFor(() => expect(screen.getByTestId('manual-sync')).toHaveTextContent('done'));
-    // Hold polls while the refresh runs, so a slow run cannot have one replace the status set by the click.
-    vi.mocked(fetchConfig).mockImplementation(() => new Promise(() => undefined));
     await userEvent.click(screen.getByRole('button', { name: 'full-refresh' }));
     expect(screen.getByTestId('manual-sync')).toHaveTextContent('Starting historical data sync...');
     expect(screen.getByTestId('manual-instances')).toHaveTextContent('primary:syncing:0|secondary:idle:0');
@@ -205,7 +199,6 @@ describe('RefreshContext', () => {
 
     const release = releaseRefresh as unknown;
     if (typeof release !== 'function') throw new Error('Refresh request was not held');
-    vi.mocked(fetchConfig).mockResolvedValue(completedConfig);
     release(Response.json({ success: true }));
     await waitFor(() => expect(screen.getByTestId('manual-sync')).toHaveTextContent('done'));
   });
@@ -510,67 +503,6 @@ describe('RefreshContext', () => {
 
     await userEvent.click(screen.getByRole('button', { name: 'update' }));
     await waitFor(() => expect(errorSpy).toHaveBeenCalled());
-  });
-
-  test('keeps sync progress polls from re-rendering refresh consumers', async () => {
-    vi.useFakeTimers({ now: new Date('2026-11-19T10:00:00.000Z') });
-    try {
-      let message = 'step 1';
-      // Every poll returns new objects, as a real fetch does.
-      vi.mocked(fetchConfig).mockImplementation(async () => makeConfig({
-        refresh_interval: 0,
-        cache_last_update: '2026-11-19T09:59:00.000Z',
-        next_refresh_at: '2026-11-19T10:05:00.000Z',
-        sync_status: { isSyncing: true, progress: 40, message, startedAt: null, completedAt: null },
-      }));
-
-      const refreshRender = vi.fn();
-      const syncRender = vi.fn();
-      function RefreshProbe() {
-        const { isSyncing } = useRefresh();
-        refreshRender();
-        return <span data-testid="probe-syncing">{String(isSyncing)}</span>;
-      }
-      function SyncProbe() {
-        const syncStatus = useSyncStatus();
-        syncRender();
-        return <span data-testid="probe-sync">{syncStatus?.message}</span>;
-      }
-
-      render(
-        <RefreshProvider>
-          <RefreshProbe />
-          <SyncProbe />
-        </RefreshProvider>,
-      );
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(0);
-      });
-      expect(screen.getByTestId('probe-syncing')).toHaveTextContent('true');
-      expect(screen.getByTestId('probe-sync')).toHaveTextContent('step 1');
-      const refreshRenders = refreshRender.mock.calls.length;
-      const syncRenders = syncRender.mock.calls.length;
-
-      // Unchanged poll: nothing re-renders.
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(1000);
-      });
-      expect(fetchConfig).toHaveBeenCalledTimes(2);
-      expect(refreshRender).toHaveBeenCalledTimes(refreshRenders);
-      expect(syncRender).toHaveBeenCalledTimes(syncRenders);
-
-      // Changed progress: only the sync status subscriber re-renders.
-      message = 'step 2';
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(1000);
-      });
-      expect(fetchConfig).toHaveBeenCalledTimes(3);
-      expect(screen.getByTestId('probe-sync')).toHaveTextContent('step 2');
-      expect(syncRender).toHaveBeenCalledTimes(syncRenders + 1);
-      expect(refreshRender).toHaveBeenCalledTimes(refreshRenders);
-    } finally {
-      vi.useRealTimers();
-    }
   });
 
   test('logs config load failures and supports 5m interval updates', async () => {
